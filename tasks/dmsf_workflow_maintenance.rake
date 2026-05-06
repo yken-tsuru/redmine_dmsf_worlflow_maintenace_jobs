@@ -29,36 +29,59 @@ namespace :redmine do
 
         puts "--- 停滞または問題のあるワークフローのレポート (しきい値: #{days}日) ---"
 
-        # 進行中のリビジョンを取得
+        # ワークフローが割り当てられている全リビジョンを取得（完了分を含む）
         revisions = DmsfFileRevision.visible.joins(:dmsf_file)
-                                    .where(workflow: DmsfWorkflow::STATE_WAITING_FOR_APPROVAL)
+                                    .where.not(workflow: nil)
+
+        puts "  チェック対象リビジョン数: #{revisions.count}"
+        found_any = false
 
         revisions.each do |revision|
           workflow = revision.dmsf_workflow
           next unless workflow
 
-          assignments = workflow.next_assignments(revision.id)
+          # すべてのアサインメント（過去のステップ・将来のステップを含む）をチェック
+          assignments = revision.dmsf_workflow_step_assignment
           assignments.each do |assignment|
             user = assignment.user
-            is_anonymous = user.type == 'AnonymousUser'
-            is_inactive = !user.active?
-            is_stalled = revision.dmsf_workflow_started_at < threshold if revision.dmsf_workflow_started_at
+            is_deleted = user.nil?
+            is_anonymous = user&.anonymous?
+            is_inactive = user && !user.active?
+            # 開始日時がある場合のみ、しきい値と比較
+            is_stalled = revision.dmsf_workflow_started_at && revision.dmsf_workflow_started_at < threshold
 
-            if is_anonymous || is_inactive || is_stalled
+            if is_deleted || is_anonymous || is_inactive || is_stalled
               reason = []
+              reason << "ユーザー削除済み" if is_deleted
               reason << "匿名ユーザー" if is_anonymous
               reason << "非アクティブ" if is_inactive && !is_anonymous
               reason << "停滞(#{days}日以上)" if is_stalled
 
-              puts "[Revision ##{revision.id}] #{revision.name}"
-              puts "  プロジェクト: #{revision.project.name}"
-              puts "  現在の担当: #{user.name} (ID: #{user.id})"
-              puts "  理由: #{reason.join(', ')}"
-              puts "  開始日時: #{revision.dmsf_workflow_started_at}"
+              state_label = case revision.workflow
+                            when DmsfWorkflow::STATE_WAITING_FOR_APPROVAL then "承認待ち"
+                            when DmsfWorkflow::STATE_ASSIGNED then "割り当て済み"
+                            when DmsfWorkflow::STATE_APPROVED then "承認済み"
+                            when DmsfWorkflow::STATE_REJECTED then "却下済み"
+                            when DmsfWorkflow::STATE_OBSOLETE then "廃止"
+                            else "状態:#{revision.workflow}"
+                            end
+
+              puts "[Revision ##{revision.id}] #{revision.name} (#{state_label})"
+              puts "  プロジェクト: #{revision.project&.name || 'N/A'}"
+              if is_deleted
+                puts "  現在の担当: (不明・削除済み) (ID: #{assignment.user_id})"
+              else
+                puts "  現在の担当: #{user.name} (ID: #{user.id})"
+              end
+              puts "  理由: #{reason.join(', ')}#{' (完了済みステップ)' unless assignment.add?(revision.id)}"
+              puts "  開始日時: #{revision.dmsf_workflow_started_at || '(未開始)'}"
               puts "-" * 40
+              found_any = true
             end
           end
         end
+
+        puts "問題のあるワークフローは見つかりませんでした。" unless found_any
       end
 
       task reassign: :environment do
@@ -73,21 +96,32 @@ namespace :redmine do
         from_user = from_id == 'anonymous' ? User.anonymous : User.find_by(id: from_id)
         to_user = User.find_by(id: to_id)
 
-        unless from_user && to_user
-          puts "エラー: ユーザーが見つかりません。 (From: #{from_id}, To: #{to_id})"
+        # 移行先は必須
+        if to_user.nil?
+          puts "エラー: 移行先ユーザー (ID: #{to_id}) が見つかりません。"
           exit 1
         end
 
-        puts "#{from_user.name} (ID: #{from_user.id}) から #{to_user.name} (ID: #{to_user.id}) へ再割り当てを開始します..."
+        # 移行元が User.find で見つからない場合（削除済み）でも ID 指定なら続行できるようにする
+        from_user_id = if from_id == 'anonymous'
+                         User.anonymous.id
+                       elsif from_user
+                         from_user.id
+                       else
+                         from_id.to_i
+                       end
+
+        from_label = from_user ? "#{from_user.name} (ID: #{from_user.id})" : "ユーザーID: #{from_user_id} (削除済み)"
+        puts "#{from_label} から #{to_user.name} (ID: #{to_user.id}) へ再割り当てを開始します..."
 
         ActiveRecord::Base.transaction do
           # 1. 進行中のアサインメントを更新
-          assignments = DmsfWorkflowStepAssignment.where(user_id: from_user.id)
+          assignments = DmsfWorkflowStepAssignment.where(user_id: from_user_id)
           count = assignments.update_all(user_id: to_user.id)
           puts "  - DmsfWorkflowStepAssignment: #{count} 件更新"
 
           # 2. テンプレート（ステップ定義）を更新
-          steps = DmsfWorkflowStep.where(user_id: from_user.id)
+          steps = DmsfWorkflowStep.where(user_id: from_user_id)
           count = steps.update_all(user_id: to_user.id)
           puts "  - DmsfWorkflowStep (テンプレート): #{count} 件更新"
         end
@@ -108,15 +142,26 @@ namespace :redmine do
         from_user = from_id == 'anonymous' ? User.anonymous : User.find_by(id: from_id)
         to_user = User.find_by(id: to_id)
 
-        unless from_user && to_user
-          puts "エラー: ユーザーが見つかりません。"
+        # 移行先は必須
+        if to_user.nil?
+          puts "エラー: 移行先ユーザー (ID: #{to_id}) が見つかりません。"
           exit 1
         end
 
-        mode_label = dry_run ? "[DRY RUN] " : ""
-        puts "#{mode_label}承認履歴の修復を開始します (From: #{from_user.name}, To: #{to_user.name})..."
+        # 移行元が User.find で見つからない場合（削除済み）でも ID 指定なら続行できるようにする
+        from_user_id = if from_id == 'anonymous'
+                         User.anonymous.id
+                       elsif from_user
+                         from_user.id
+                       else
+                         from_id.to_i
+                       end
 
-        query = DmsfWorkflowStepAction.where(author_id: from_user.id)
+        mode_label = dry_run ? "[DRY RUN] " : ""
+        from_label = from_user ? "#{from_user.name} (ID: #{from_user.id})" : "ユーザーID: #{from_user_id} (削除済み)"
+        puts "#{mode_label}承認履歴の修復を開始します (From: #{from_label}, To: #{to_user.name})..."
+
+        query = DmsfWorkflowStepAction.where(author_id: from_user_id)
         if rev_id.present?
           query = query.joins(:dmsf_workflow_step_assignment)
                        .where(dmsf_workflow_step_assignments: { dmsf_file_revision_id: rev_id })
